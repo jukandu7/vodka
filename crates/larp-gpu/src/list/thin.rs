@@ -798,6 +798,16 @@ fn priority_mode() -> PriorityMode {
     *MODE.get_or_init(|| PriorityMode::parse(std::env::var("LARP_THIN_PRIORITY").ok().as_deref()))
 }
 
+// Only the demand policy may escalate a worker on a timed-out submission.
+// Leave the fixed priority modes and the streaming boost budget alone.
+fn tail_boost_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        cfg!(windows) && priority_mode() == PriorityMode::Demand && early_priority()
+            && default_on_flag(std::env::var("LARP_THIN_TAIL_BOOST").ok().as_deref())
+    })
+}
+
 #[inline]
 pub(crate) fn pack_owner(slot: usize, epoch: u64) -> u64 {
     if slot >= 255 { return 0; }
@@ -901,6 +911,7 @@ struct WorkerCtrl {
 pub(crate) struct WorkerSlot {
     epoch: AtomicU64,
     boosted: AtomicBool,
+    tail_boosted: AtomicBool,
     ctrl: Mutex<WorkerCtrl>,
 }
 
@@ -909,6 +920,7 @@ impl WorkerSlot {
         Self {
             epoch: AtomicU64::new(0),
             boosted: AtomicBool::new(false),
+            tail_boosted: AtomicBool::new(false),
             ctrl: Mutex::new(WorkerCtrl { handle: 0, boosted: false }),
         }
     }
@@ -981,6 +993,26 @@ impl WorkerSlot {
         }
     }
 
+    // Upgrade an existing donation only. The normal restore releases its
+    // single budget slot. Never let the upgrade carry into another list.
+    fn raise_tail_with(&self, ep: u64, raise: impl FnOnce(usize) -> bool) -> bool {
+        if ep & 1 == 0 || self.epoch.load(Acquire) != ep || self.tail_boosted.load(Acquire) {
+            return false;
+        }
+        let ctrl = held(&self.ctrl);
+        if !ctrl.boosted || ctrl.handle == 0 || self.tail_boosted.load(Relaxed) {
+            return false;
+        }
+        // Pair with OwnerGuard dropping the epoch before checking this flag.
+        // A finishing worker either invalidates ep or waits for ctrl to restore.
+        self.tail_boosted.store(true, SeqCst);
+        if self.epoch.load(SeqCst) != ep || !raise(ctrl.handle) {
+            self.tail_boosted.store(false, Release);
+            return false;
+        }
+        true
+    }
+
     fn ensure_normal(&self) -> bool {
         self.ensure_normal_with(|handle, own, above| {
             if !set_thread_priority_os(handle, own, above) {
@@ -1023,6 +1055,7 @@ impl WorkerSlot {
             return false;
         }
         ctrl.boosted = false;
+        self.tail_boosted.store(false, Release);
         self.boosted.store(false, Release);
         true
     }
@@ -1041,6 +1074,9 @@ impl Drop for OwnerGuard<'_> {
         // Handoff or rescheduling can publish a successor before we unwind.
         let _ = self.owner.compare_exchange(self.token, 0, Release, Relaxed);
         self.worker.end_recording();
+        if self.worker.tail_boosted.load(SeqCst) {
+            self.worker.ensure_normal();
+        }
     }
 }
 
@@ -1128,6 +1164,23 @@ fn boost_owner(rec: &Recording, blocked: bool) {
     if let Some((slot, ep)) = unpack_owner(packed) {
         WORKER_SLOTS[slot].boost_if_epoch(ep, false, blocked);
     }
+}
+
+fn raise_tail_owner(token: u64) -> bool {
+    let Some((slot, ep)) = unpack_owner(token) else { return false };
+    WORKER_SLOTS[slot].raise_tail_with(ep, |handle| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+            // SAFETY: ctrl pins the registered worker's duplicate handle.
+            unsafe { SetThreadPriority(handle as _, THREAD_PRIORITY_HIGHEST) != 0 }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = handle;
+            false
+        }
+    })
 }
 
 fn wake_workers(wake_count: usize) {
@@ -1471,7 +1524,11 @@ impl Recording {
                             let limit = background_limit(threads(), stream_pressure());
                             if ACTIVE_WORKERS.load(Acquire) > limit
                                 && let Ok(mut ready) = READY.try_lock()
-                                && active.yield_excess(limit)
+                            // Submission may have marked this list and searched
+                            // READY since the check above. Recheck under READY
+                            // before giving up the only active translator.
+                            && !self.required.load(Acquire) && SUBMITTING.load(Acquire) == 0
+                            && active.yield_excess(limit)
                             {
                                 ready.queue.push_back(self.clone());
                                 return None;
@@ -1717,7 +1774,8 @@ fn start() {
                 loop {
                     if prio_mode == PriorityMode::Demand
                         && WORKER_SLOTS[slot].is_boosted()
-                        && (!recording.required.load(Acquire) || SUBMITTING.load(Acquire) == 0)
+                        && (WORKER_SLOTS[slot].tail_boosted.load(Acquire)
+                            || !recording.required.load(Acquire) || SUBMITTING.load(Acquire) == 0)
                     {
                         WORKER_SLOTS[slot].ensure_normal();
                     }
@@ -1739,6 +1797,7 @@ fn start() {
         early_priority = early_priority(),
         largest_first = by_size,
         priority = prio_mode.label(),
+        tail_boost = tail_boost_enabled(),
         disable_throttling = prio_mode.disable_throttling(),
         cores = if fast_cores { "fast" } else { "all" },
         "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)"
@@ -1840,6 +1899,18 @@ fn promote_pending(
     (first, wake)
 }
 
+// Only back off the watchdog when the same worker still owns the last
+// required list. CLOSE wakes the waiter immediately in either case.
+fn submission_timeout(owner: u64, timed_out_owner: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(if owner != 0 && owner == timed_out_owner { 20 } else { 5 })
+}
+
+fn still_last_owner(pending: &[Arc<Recording>], owner: u64) -> bool {
+    let Some((target, rest)) = pending.split_first() else { return false };
+    owner != 0 && target.required.load(Acquire) && !target.done()
+        && target.owner.load(Acquire) == owner && rest.iter().all(|r| r.done())
+}
+
 /// The lists of ours for the title lists of a submission, in order, each
 /// translated to its end (lists not written down as they are).
 ///
@@ -1859,6 +1930,9 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut sleep_us = 0u64;
     let mut inline_lists = 0usize;
     let mut waits = 0usize;
+    let mut timeouts = 0usize;
+    let mut stalled_timeouts = 0usize;
+    let mut tail_boosts = 0usize;
     let mut out = Vec::with_capacity(lists.len());
     let mut slots = smallvec::SmallVec::<[Option<Arc<Recording>>; 8]>::new();
     let mut pending = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
@@ -1913,6 +1987,8 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let incomplete = pending.len();
     if !pending.is_empty() {
         let measure = threshold != 0 || crate::host::hitch_threshold_us() != 0;
+        let tail_boost = tail_boost_enabled();
+        let mut timed_out_owner = 0;
         // Immediately elevate any worker already translating an in-flight
         // recording from this batch so it runs in parallel with our inline work.
         if demand_boost {
@@ -1974,14 +2050,29 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             let target = &pending[0];
             let inner = held(&target.inner);
             if !target.done() {
+                let owner = if tail_boost { target.owner.load(Acquire) } else { 0 };
+                let timeout = submission_timeout(owner, timed_out_owner);
+                let before = target.translated.load(Relaxed);
                 let start = measure.then(std::time::Instant::now);
-                let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
-                if !notified {
-                    check_ready = true;
-                }
+                let notified = target.wait_for_change(inner, true, timeout);
                 if let Some(start) = start {
                     sleep_us += start.elapsed().as_micros() as u64;
                     waits += 1;
+                }
+                if !notified {
+                    timeouts += 1;
+                    stalled_timeouts += usize::from(target.translated.load(Acquire) == before);
+                    if still_last_owner(&pending, owner) {
+                        // A required, owned list cannot yield. Its completion
+                        // notification is enough until the next watchdog check.
+                        if timed_out_owner != owner {
+                            tail_boosts += usize::from(raise_tail_owner(owner));
+                        }
+                        timed_out_owner = owner;
+                    } else {
+                        timed_out_owner = 0;
+                        check_ready = true;
+                    }
                 }
             }
         }
@@ -2016,6 +2107,12 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
     crate::host::note_hitch_us(crate::host::HITCH_THIN_INLINE, inline_us);
     crate::host::note_hitch_us(crate::host::HITCH_THIN_BLOCKED, sleep_us);
+    if sleep_us >= 20_000 {
+        tracing::info!(
+            sleep_us, inline_us, incomplete, waits, timeouts, stalled_timeouts, tail_boosts,
+            "deferred lists: slow submission wait"
+        );
+    }
     if threshold != 0 && total_us >= threshold {
         tracing::info!(
             total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,
@@ -3636,6 +3733,109 @@ mod scheduler_tests {
         }
         assert!(!inner.has_pending());
         assert_eq!(inner.take_finished(), [vec![0], vec![11], vec![22]]);
+    }
+
+    #[test]
+    fn slow_submission_requires_one_stable_required_owner() {
+        let target = job(true);
+        let other = job(true);
+        let owner = pack_owner(0, 1);
+        let successor = pack_owner(0, 3);
+        let pending = [target.clone(), other.clone()];
+        assert!(!still_last_owner(&pending, 0));
+        target.owner.store(owner, Release);
+        assert!(!still_last_owner(&pending, owner));
+        other.done.store(true, Release);
+        assert!(still_last_owner(&pending, owner));
+        assert_eq!(submission_timeout(0, 0).as_millis(), 5);
+        assert_eq!(submission_timeout(owner, 0).as_millis(), 5);
+        assert_eq!(submission_timeout(owner, owner).as_millis(), 20);
+        target.owner.store(successor, Release);
+        assert!(!still_last_owner(&pending, owner));
+        assert_eq!(submission_timeout(successor, owner).as_millis(), 5);
+        target.required.store(false, Release);
+        assert!(!still_last_owner(&pending, successor));
+        target.required.store(true, Release);
+        target.done.store(true, Release);
+        assert!(!still_last_owner(&pending, successor));
+    }
+
+    #[test]
+    fn tail_upgrade_respects_existing_donation_and_rejects_stale_requests() {
+        let slot = WorkerSlot::new();
+        let ep = slot.begin_recording();
+        assert!(!slot.raise_tail_with(ep, |_| unreachable!()));
+        assert!(slot.boost_if_epoch_with(ep, true, |_, _, _| true));
+        assert!(!slot.raise_tail_with(ep, |_| unreachable!()));
+        held(&slot.ctrl).handle = 42;
+        assert!(!slot.raise_tail_with(ep, |_| false));
+        assert!(!slot.tail_boosted.load(Acquire));
+        assert!(slot.is_boosted());
+        assert!(slot.raise_tail_with(ep, |h| h == 42));
+        assert!(!slot.raise_tail_with(ep, |_| unreachable!()));
+        slot.end_recording();
+        assert!(slot.ensure_normal_with(|_, _, above| !above));
+        assert!(!slot.tail_boosted.load(Acquire));
+        let next = slot.begin_recording();
+        assert!(slot.boost_if_epoch_with(next, true, |_, _, _| true));
+        assert!(!slot.raise_tail_with(ep, |_| unreachable!()));
+        assert!(!slot.tail_boosted.load(Acquire));
+        slot.end_recording();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn timed_out_owner_returns_to_normal_before_the_next_recording() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+            THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+        };
+        if !tail_boost_enabled() {
+            return;
+        }
+        // Hold a simulated in-flight list until the real submission path
+        // times out and raises its owner through the cross-thread handle.
+        std::thread::spawn(|| {
+            let index = MOST_THREADS - 1;
+            let worker = &WORKER_SLOTS[index];
+            let _registration = worker.register_current_thread();
+            let ep = worker.begin_recording();
+            let token = pack_owner(index, ep);
+            let rec = job(false);
+            rec.owner.store(token, Release);
+            let guard = OwnerGuard { owner: &rec.owner, worker, token };
+            // SAFETY: synchronous query on the current test thread.
+            let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
+            assert!(worker.boost_if_epoch(ep, true, true));
+            assert_eq!(priority(), THREAD_PRIORITY_ABOVE_NORMAL);
+            let submitted_rec = rec.clone();
+            let waiter = std::thread::spawn(move || {
+                let mut list = super::upload_tests::closed_list();
+                list.object = Object::new(&THIN_FUNCTIONS);
+                list.thin.get_mut().unwrap().recording = Some(submitted_rec);
+                assert!(submitted(&[(&raw const *list).cast()]).is_empty());
+            });
+            let start = std::time::Instant::now();
+            while priority() != THREAD_PRIORITY_HIGHEST && start.elapsed().as_secs() < 5 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let observed = priority();
+            let inner = held(&rec.inner);
+            rec.done.store(true, Release);
+            drop(inner);
+            rec.moved.notify_all();
+            drop(guard);
+            waiter.join().unwrap();
+            assert_eq!(observed, THREAD_PRIORITY_HIGHEST);
+            assert_eq!(rec.waiters.load(Acquire), 0);
+            assert_eq!(priority(), THREAD_PRIORITY_NORMAL);
+            assert!(!worker.is_boosted());
+            let next = worker.begin_recording();
+            assert_ne!(next, ep);
+            assert!(!raise_tail_owner(token));
+            assert_eq!(priority(), THREAD_PRIORITY_NORMAL);
+            worker.end_recording();
+        }).join().unwrap();
     }
 
     #[test]
