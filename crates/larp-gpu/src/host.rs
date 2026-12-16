@@ -1934,7 +1934,13 @@ pub(crate) const HITCH_REFLEX: usize = 6;
 pub(crate) const HITCH_FRAME_WAIT: usize = 7;
 pub(crate) const HITCH_HEAPFEED: usize = 8;
 pub(crate) const HITCH_PSO_WAIT: usize = 9;
-static HITCH_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+// These two components are already included in HITCH_THIN_WAIT.
+pub(crate) const HITCH_THIN_INLINE: usize = 10;
+pub(crate) const HITCH_THIN_BLOCKED: usize = 11;
+const HITCH_PREP_WATCH: usize = 12;
+const HITCH_PREP_LISTS: usize = 13;
+const HITCH_PREP_SEND: usize = 14;
+static HITCH_US: [std::sync::atomic::AtomicU64; 15] = [const { std::sync::atomic::AtomicU64::new(0) }; 15];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[inline]
@@ -1944,7 +1950,7 @@ pub(crate) fn note_hitch_us(slot: usize, us: u64) {
     }
 }
 
-fn hitch_threshold_us() -> u64 {
+pub(crate) fn hitch_threshold_us() -> u64 {
     static THRESH: OnceLock<u64> = OnceLock::new();
     *THRESH.get_or_init(|| {
         std::env::var("LARP_HITCH_MS")
@@ -11698,6 +11704,14 @@ impl Host {
             }
             SUBMIT_RANGES.set(ranges);
         }
+        // Match HITCH_PREP: only the asynchronous path excludes time spent
+        // settling older submissions. Sample at phase boundaries, never per list.
+        let measure_prep = hitch_threshold_us() != 0;
+        let prep_elapsed = |elapsed: std::time::Duration, settled| {
+            let net = if late { elapsed.saturating_sub(settled) } else { elapsed };
+            net.as_micros() as u64
+        };
+        let watch_us = if measure_prep { prep_elapsed(started.elapsed(), settled) } else { 0 };
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]).
@@ -11854,6 +11868,7 @@ impl Host {
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
         }
+        let through_lists_us = if measure_prep { prep_elapsed(started.elapsed(), settled) } else { 0 };
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         // Flush alias-pool tile mappings first in case any texture target is
@@ -11954,6 +11969,16 @@ impl Host {
             false
         };
         let prepared = std::time::Instant::now();
+        let prep_us = prep_elapsed(prepared - started, settled);
+        let note_prep = || {
+            SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
+            if measure_prep {
+                note_hitch_us(HITCH_PREP, prep_us);
+                note_hitch_us(HITCH_PREP_WATCH, watch_us);
+                note_hitch_us(HITCH_PREP_LISTS, through_lists_us.saturating_sub(watch_us));
+                note_hitch_us(HITCH_PREP_SEND, prep_us.saturating_sub(through_lists_us));
+            }
+        };
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
@@ -12078,9 +12103,7 @@ impl Host {
                 writes.extend(deferred.writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)));
                 group += usize::from(deferred.ends_at_write);
             }
-            let prep_us = (prepared - started).saturating_sub(settled).as_micros() as u64;
-            SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
-            note_hitch_us(HITCH_PREP, prep_us);
+            note_prep();
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock, before);
@@ -12210,11 +12233,9 @@ impl Host {
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::Release);
         let gpu = prepared.elapsed();
-        let prep_us = (prepared - started).as_micros() as u64;
         let gpu_us = gpu.as_micros() as u64;
-        SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
+        note_prep();
         SUBMISSION_US[1].fetch_add(gpu_us, Ordering::Relaxed);
-        note_hitch_us(HITCH_PREP, prep_us);
         note_hitch_us(HITCH_GPU_WAIT, gpu_us);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
@@ -15871,9 +15892,14 @@ impl Meter {
                     present_ms = format_args!("{:.1}", h_us[HITCH_PRESENT] as f64 / 1e3),
                     dlssfg_ms = format_args!("{:.1}", h_us[HITCH_DLSSFG] as f64 / 1e3),
                     prep_ms = format_args!("{:.1}", h_us[HITCH_PREP] as f64 / 1e3),
+                    prep_watch_ms = format_args!("{:.1}", h_us[HITCH_PREP_WATCH] as f64 / 1e3),
+                    prep_lists_ms = format_args!("{:.1}", h_us[HITCH_PREP_LISTS] as f64 / 1e3),
+                    prep_send_ms = format_args!("{:.1}", h_us[HITCH_PREP_SEND] as f64 / 1e3),
                     pre_prep_ms = format_args!("{:.1}", h_us[HITCH_PRE_PREP] as f64 / 1e3),
                     gpu_wait_ms = format_args!("{:.1}", h_us[HITCH_GPU_WAIT] as f64 / 1e3),
                     thin_wait_ms = format_args!("{:.1}", h_us[HITCH_THIN_WAIT] as f64 / 1e3),
+                    thin_inline_ms = format_args!("{:.1}", h_us[HITCH_THIN_INLINE] as f64 / 1e3),
+                    thin_blocked_ms = format_args!("{:.1}", h_us[HITCH_THIN_BLOCKED] as f64 / 1e3),
                     reflex_ms = format_args!("{:.1}", h_us[HITCH_REFLEX] as f64 / 1e3),
                     frame_wait_ms = format_args!("{:.1}", h_us[HITCH_FRAME_WAIT] as f64 / 1e3),
                     heapfeed_ms = format_args!("{:.1}", h_us[HITCH_HEAPFEED] as f64 / 1e3),

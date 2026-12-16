@@ -1860,8 +1860,8 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut inline_lists = 0usize;
     let mut waits = 0usize;
     let mut out = Vec::with_capacity(lists.len());
-    let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
-    let mut pending: Vec<Arc<Recording>> = Vec::new();
+    let mut slots = smallvec::SmallVec::<[Option<Arc<Recording>>; 8]>::new();
+    let mut pending = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
     // Pre-mark every incomplete recording in this batch before closing any list
     // so workers waking or hitting a chunk boundary immediately see the full
     // batch (including large recordings near the end of `lists`).
@@ -1879,7 +1879,6 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     for &l in lists {
         if !is_front(l) {
             out.push(l);
-            slots.push(None);
             continue;
         }
         let mut front = locked_front(l);
@@ -1890,17 +1889,30 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
         front.close();
         front.submitted = true;
-        if let Some(recording) = front.recording.clone() {
-            if !recording.done() {
+        if let Some(recording) = &front.recording {
+            let done = recording.done();
+            // A completed list is already published. Avoid retaining it and
+            // walking the output again unless the trace needs its history.
+            if done && threshold == 0 {
+                let back = recording.back();
+                if !back.is_null() {
+                    out.push(back);
+                }
+                continue;
+            }
+            if !done {
                 pending.push(recording.clone());
             }
+            // Only materialize slots once a placeholder is needed.
+            slots.resize_with(out.len(), || None);
+            slots.push(Some(recording.clone()));
             out.push(std::ptr::null());
-            slots.push(Some(recording));
         }
     }
     let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
     let incomplete = pending.len();
     if !pending.is_empty() {
+        let measure = threshold != 0 || crate::host::hitch_threshold_us() != 0;
         // Immediately elevate any worker already translating an in-flight
         // recording from this batch so it runs in parallel with our inline work.
         if demand_boost {
@@ -1909,7 +1921,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             }
         }
         let mut run_inline = |rec: Arc<Recording>| {
-            let start = (threshold != 0).then(std::time::Instant::now);
+            let start = measure.then(std::time::Instant::now);
             rec.run_guarded();
             if let Some(start) = start {
                 inline_us += start.elapsed().as_micros() as u64;
@@ -1962,7 +1974,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             let target = &pending[0];
             let inner = held(&target.inner);
             if !target.done() {
-                let start = (threshold != 0).then(std::time::Instant::now);
+                let start = measure.then(std::time::Instant::now);
                 let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
                 if !notified {
                     check_ready = true;
@@ -1982,24 +1994,28 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     };
     // Resolve placeholders in submission order in the original output buffer.
     // Only a missing translated list removes a slot, so written never passes i.
-    let mut written = 0;
-    for (i, slot) in slots.into_iter().enumerate() {
-        let list = match slot {
-            None => out[i],
-            Some(recording) => {
-                let back = recording.back();
-                if back.is_null() {
-                    continue;
+    if !slots.is_empty() {
+        let mut written = 0;
+        for i in 0..out.len() {
+            let list = match slots.get(i) {
+                Some(Some(recording)) => {
+                    let back = recording.back();
+                    if back.is_null() {
+                        continue;
+                    }
+                    back
                 }
-                back
-            }
-        };
-        out[written] = list;
-        written += 1;
+                _ => out[i],
+            };
+            out[written] = list;
+            written += 1;
+        }
+        out.truncate(written);
     }
-    out.truncate(written);
     let total_us = thin_t0.elapsed().as_micros() as u64;
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
+    crate::host::note_hitch_us(crate::host::HITCH_THIN_INLINE, inline_us);
+    crate::host::note_hitch_us(crate::host::HITCH_THIN_BLOCKED, sleep_us);
     if threshold != 0 && total_us >= threshold {
         tracing::info!(
             total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,
@@ -3124,6 +3140,76 @@ mod scheduler_tests {
             [direct_ptr, back_ptr, std::ptr::null(), back_ptr]
         );
         assert!(submitted(&[gap]).is_empty());
+    }
+
+    #[test]
+    fn submitted_preserves_ready_and_direct_slots_around_pending_lists() {
+        let back = super::upload_tests::closed_list();
+        let ptr: This = (&raw const *back).cast();
+        let finished = job(false);
+        finished.back_ptr.store(ptr as usize, Release);
+        finished.done.store(true, Release);
+        let missing = job(false);
+        let make_front = |r: &Arc<Recording>| {
+            let mut list = super::upload_tests::closed_list();
+            list.object = Object::new(&THIN_FUNCTIONS);
+            list.thin.get_mut().unwrap().recording = Some(r.clone());
+            list
+        };
+        let ready = make_front(&finished);
+        let pending = make_front(&missing);
+        let a: This = (&raw const *ready).cast();
+        let b: This = (&raw const *pending).cast();
+        let direct = std::ptr::null();
+        // Force both scratch arrays past their inline capacity, then remove
+        // missing translations without dropping trailing direct/null slots.
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let start = std::time::Instant::now();
+                while missing.waiters.load(Acquire) == 0 && start.elapsed().as_secs() < 5 {
+                    std::thread::yield_now();
+                }
+                let inner = held(&missing.inner);
+                missing.done.store(true, Release);
+                drop(inner);
+                missing.moved.notify_all();
+            });
+            assert_eq!(
+                submitted(&[a, b, b, b, b, direct, a, b, b, b, b, b, direct, a]),
+                [ptr, direct, ptr, direct, ptr]
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "manual CPU timing for already translated submissions"]
+    fn time_completed_submissions() {
+        let back = super::upload_tests::closed_list();
+        let ptr: This = (&raw const *back).cast();
+        let fronts: Vec<_> = (0..32).map(|_| {
+            let mut list = super::upload_tests::closed_list();
+            list.object = Object::new(&THIN_FUNCTIONS);
+            let recording = job(false);
+            recording.back_ptr.store(ptr as usize, Release);
+            recording.done.store(true, Release);
+            list.thin.get_mut().unwrap().recording = Some(recording);
+            list
+        }).collect();
+        let batch: Vec<This> = fronts.iter().map(|l| (&raw const **l).cast()).collect();
+        for n in [1, 4, 8, 32] {
+            let mut samples = [0u128; 11];
+            let iters = 200_000 / n;
+            assert_eq!(submitted(&batch[..n]), vec![ptr; n]);
+            for sample in &mut samples {
+                let start = std::time::Instant::now();
+                for _ in 0..iters {
+                    std::hint::black_box(submitted(std::hint::black_box(&batch[..n])));
+                }
+                *sample = start.elapsed().as_nanos() / iters as u128;
+            }
+            samples.sort_unstable();
+            eprintln!("{n} completed lists, median {} ns/batch", samples[5]);
+        }
     }
 
     #[test]
